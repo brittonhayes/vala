@@ -80,6 +80,8 @@ single non-interactive task.`,
 		ag := agent.New(built.client, built.registry, built.gate, built.cwd, built.cfg.MaxSteps, built.cfg.Maturity,
 			sessionContext(cmd.Context(), built.cwd, built.rc.Brain), built.session())
 		repl := ui.New(ag, built.gate, sess, modelLabel(built.client), contextWindow(built.client, built.cfg), built.cfg.AutoCompactThreshold)
+		repl.Cwd = built.cwd
+		repl.Config = built.cfg
 		repl.Evidence = built.evidence
 		repl.Choice = tools.ChoiceFromRegistry(built.registry)
 		// Wire /connect: rebuild a provider from the latest stored credentials so

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/brittonhayes/vala/internal/agent"
+	"github.com/brittonhayes/vala/internal/config"
 	"github.com/brittonhayes/vala/internal/llm"
 	"github.com/brittonhayes/vala/internal/mcp"
 	"github.com/brittonhayes/vala/internal/permission"
@@ -27,6 +28,8 @@ type REPL struct {
 	Gate    *permission.Gate
 	Session *session.Session
 	Model   string
+	Cwd     string
+	Config  config.Config
 
 	// ContextWindow and AutoCompactThreshold drive optimistic auto-compaction:
 	// when the latest prompt crosses ContextWindow*AutoCompactThreshold tokens,

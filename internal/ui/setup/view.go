@@ -15,11 +15,11 @@ func (m model) View() string {
 	switch m.screen {
 	case screenHub:
 		body = m.viewHub()
-	case screenProviderPick, screenProviderAuth, screenBrainPick, screenEvidencePick:
+	case screenProviderPick, screenProviderAuth, screenProviderModel, screenBrainPick, screenEvidencePick:
 		body = m.viewSelector()
 	case screenProviderOAuth:
 		body = m.viewOAuth()
-	case screenProviderKey, screenProviderLocal, screenEvidenceForm:
+	case screenProviderKey, screenProviderLocal, screenProviderModelForm, screenEvidenceForm:
 		body = m.viewForm()
 	case screenProviderBusy, screenEvidenceBusy, screenBrainNotionBusy:
 		body = m.viewBusy()
@@ -148,6 +148,8 @@ func (m model) selectorTitle() string {
 		return "Step 1 · Connect a model provider"
 	case screenProviderAuth:
 		return "How do you want to connect " + m.provider.Name + "?"
+	case screenProviderModel:
+		return "Choose a model"
 	case screenBrainPick:
 		return "Step 2 · Set up the brain"
 	case screenEvidencePick:
@@ -160,6 +162,8 @@ func (m model) viewForm() string {
 	title := "Connect " + m.provider.Name
 	if m.screen == screenEvidenceForm {
 		title = "Connect " + titleCase(m.evidencePreset)
+	} else if m.screen == screenProviderModelForm {
+		title = "Choose a model"
 	}
 	var b strings.Builder
 	b.WriteString(m.header(title) + "\n\n")

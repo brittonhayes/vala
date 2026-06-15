@@ -49,9 +49,20 @@ func init() {
 
 // runConnect drives the interactive provider setup and persists the result.
 func runConnect(preselect string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
 	store, err := auth.Load()
 	if err != nil {
 		return fmt.Errorf("read credentials: %w", err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(cwd)
+	if err != nil {
+		return err
 	}
 
 	info, err := pickProvider(store, preselect)
@@ -84,21 +95,14 @@ func runConnect(preselect string) error {
 		cred.Key = key
 	}
 
-	// Model selection: default to the provider's recommended model, with the
-	// curated catalog shown as a hint.
-	if models := llm.CatalogModels(info.ID); len(models) > 0 {
-		fmt.Fprintf(os.Stderr, "  known models: %s\n", strings.Join(models, ", "))
+	model, err := pickModel(ctx, cfg, info, cred)
+	if err != nil {
+		return err
 	}
-	model := promptDefault(fmt.Sprintf("Model [%s]: ", info.DefaultModel), info.DefaultModel)
 	cred.Model = model
 
 	if err := store.Set(info.ID, cred); err != nil {
 		return fmt.Errorf("save credential: %w", err)
-	}
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
 	}
 	if err := config.SaveProvider(cwd, info.ID, model); err != nil {
 		return fmt.Errorf("save provider to .vala.json: %w", err)
@@ -110,6 +114,82 @@ func runConnect(preselect string) error {
 	fmt.Fprintf(os.Stderr, "  provider   → ./.vala.json\n")
 	fmt.Fprintf(os.Stderr, "  run `vala` to start a session.\n")
 	return nil
+}
+
+func pickModel(ctx context.Context, cfg config.Config, info llm.ProviderInfo, cred auth.Credential) (string, error) {
+	fmt.Fprintf(os.Stderr, "\nDiscovering models for %s…\n", info.Name)
+	models, err := llm.DiscoverModels(ctx, cfg, info.ID, cred)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  model list unavailable: %v\n", err)
+		model := promptDefault(fmt.Sprintf("Model [%s]: ", info.DefaultModel), info.DefaultModel)
+		return validatePickedModel(ctx, cfg, info, cred, model)
+	}
+
+	if info.Local {
+		fmt.Fprintln(os.Stderr, "  checking installed models for tool support…")
+		models = llm.ToolCompatibleModels(ctx, cfg, info.ID, cred, models)
+		if len(models) == 0 {
+			return "", fmt.Errorf("no installed %s models accept Vala's tools; install a tool-capable model in that local runtime, then run `vala connect %s` again", info.Name, info.ID)
+		}
+	}
+
+	model := selectModel(info, models)
+	return validatePickedModel(ctx, cfg, info, cred, model)
+}
+
+func selectModel(info llm.ProviderInfo, models []string) string {
+	models = orderedModels(models, info.DefaultModel)
+	fmt.Fprintln(os.Stderr, "Choose a model:")
+	for i, model := range models {
+		mark := " "
+		if model == info.DefaultModel {
+			mark = "✓"
+		}
+		fmt.Fprintf(os.Stderr, "  %s %2d. %s\n", mark, i+1, model)
+	}
+	fmt.Fprintf(os.Stderr, "     %d. Type another model id\n", len(models)+1)
+
+	choice := promptDefault("\nSelect a model [1]: ", "1")
+	if n, err := strconv.Atoi(choice); err == nil {
+		switch {
+		case n >= 1 && n <= len(models):
+			return models[n-1]
+		case n == len(models)+1:
+			return promptDefault("Model: ", info.DefaultModel)
+		default:
+			return choice
+		}
+	}
+	return strings.TrimSpace(choice)
+}
+
+func orderedModels(models []string, def string) []string {
+	out := make([]string, 0, len(models))
+	seen := map[string]bool{}
+	if def != "" {
+		for _, model := range models {
+			if model == def {
+				out = append(out, model)
+				seen[model] = true
+				break
+			}
+		}
+	}
+	for _, model := range models {
+		if model != "" && !seen[model] {
+			out = append(out, model)
+			seen[model] = true
+		}
+	}
+	return out
+}
+
+func validatePickedModel(ctx context.Context, cfg config.Config, info llm.ProviderInfo, cred auth.Credential, model string) (string, error) {
+	model = strings.TrimSpace(model)
+	if err := llm.ValidateToolSupport(ctx, cfg, info.ID, cred, model); err != nil {
+		return "", err
+	}
+	return model, nil
 }
 
 // pickProvider resolves the provider to connect, either from a preselected id or

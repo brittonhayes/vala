@@ -58,7 +58,24 @@ func New(cfg config.Config) (Provider, error) {
 		return nil, fmt.Errorf("read credentials: %w", err)
 	}
 	cred, _ := store.Get(providerID)
+	return newWithCredential(cfg, providerID, model, info, cred, store)
+}
 
+// NewWithCredential constructs a provider using an explicit credential instead
+// of the stored auth file. Connect/setup use it to verify a model before saving
+// that credential as the active choice.
+func NewWithCredential(cfg config.Config, providerID, model string, cred auth.Credential) (Provider, error) {
+	info, err := resolveProviderInfo(cfg, providerID)
+	if err != nil {
+		return nil, err
+	}
+	return newWithCredential(cfg, providerID, model, info, cred, nil)
+}
+
+func newWithCredential(cfg config.Config, providerID, model string, info ProviderInfo, cred auth.Credential, store *auth.Store) (Provider, error) {
+	if model == "" {
+		model = info.DefaultModel
+	}
 	// Endpoint precedence: stored credential override → config override →
 	// registry default.
 	baseURL := info.BaseURL
@@ -75,9 +92,16 @@ func New(cfg config.Config) (Provider, error) {
 		if info.Protocol != ProtocolAnthropic {
 			return nil, fmt.Errorf("provider %q does not support OAuth login", providerID)
 		}
-		token, err := freshOAuthToken(store, providerID, cred)
-		if err != nil {
-			return nil, err
+		token := cred.Access
+		if store != nil {
+			var err error
+			token, err = freshOAuthToken(store, providerID, cred)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if token == "" {
+			return nil, &NoCredentialsError{Provider: providerID}
 		}
 		return newAnthropicOAuth(token, baseURL, model, cfg.MaxTokens, contextWindow), nil
 	}

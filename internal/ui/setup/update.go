@@ -33,6 +33,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case oauthExchangedMsg:
 		return m.onOAuthExchanged(msg)
 
+	case providerModelsMsg:
+		return m.onProviderModels(msg)
+
+	case providerSavedMsg:
+		return m.onProviderSaved(msg)
+
 	case notionCheckedMsg:
 		return m.onNotionChecked(msg)
 
@@ -66,7 +72,7 @@ func (m model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.errMsg = "" // any deliberate action clears the last error
 
 	switch m.screen {
-	case screenHub, screenProviderPick, screenProviderAuth, screenBrainPick, screenEvidencePick:
+	case screenHub, screenProviderPick, screenProviderAuth, screenProviderModel, screenBrainPick, screenEvidencePick:
 		switch key {
 		case "up", "k":
 			m.sel.move(-1)
@@ -78,7 +84,7 @@ func (m model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.choose()
 		}
 
-	case screenProviderOAuth, screenProviderKey, screenProviderLocal, screenEvidenceForm, screenBrainNotionPage, screenBrainNotionMCP:
+	case screenProviderOAuth, screenProviderKey, screenProviderLocal, screenProviderModelForm, screenEvidenceForm, screenBrainNotionPage, screenBrainNotionMCP:
 		if key == "esc" {
 			return m.onEsc()
 		}
@@ -255,6 +261,17 @@ func (m model) choose() (tea.Model, tea.Cmd) {
 		m.screen = screenProviderKey
 		return m, nil
 
+	case screenProviderModel:
+		if sel.id == "__custom" {
+			m.form = newForm(fieldSpec{key: "model", label: "Model ID", placeholder: m.provider.DefaultModel, value: m.provider.DefaultModel})
+			m.screen = screenProviderModelForm
+			return m, nil
+		}
+		m.providerCred.Model = sel.id
+		m.screen = screenProviderBusy
+		m.busyLabel = "Checking tool support…"
+		return m, saveProviderModelCmd(m.ctx, m.opts.Cwd, m.provider, m.providerCred)
+
 	case screenBrainPick:
 		switch sel.id {
 		case "local":
@@ -302,11 +319,10 @@ func (m model) submitForm() (tea.Model, tea.Cmd) {
 		if url == "" {
 			url = m.provider.BaseURL
 		}
-		if err := m.saveProvider(auth.Credential{Type: "api", BaseURL: url, Model: m.provider.DefaultModel}); err != nil {
-			m.errMsg = err.Error()
-			return m, nil
-		}
-		return m.providerConnected()
+		m.providerCred = auth.Credential{Type: "api", BaseURL: url}
+		m.screen = screenProviderBusy
+		m.busyLabel = "Finding tool-capable models…"
+		return m, discoverProviderModelsCmd(m.ctx, m.opts.Cwd, m.provider, m.providerCred)
 
 	case screenProviderKey:
 		key := strings.TrimSpace(m.form.value("key"))
@@ -314,11 +330,21 @@ func (m model) submitForm() (tea.Model, tea.Cmd) {
 			m.errMsg = "no API key entered"
 			return m, nil
 		}
-		if err := m.saveProvider(auth.Credential{Type: "api", Key: key, Model: m.provider.DefaultModel}); err != nil {
-			m.errMsg = err.Error()
+		m.providerCred = auth.Credential{Type: "api", Key: key}
+		m.screen = screenProviderBusy
+		m.busyLabel = "Finding models…"
+		return m, discoverProviderModelsCmd(m.ctx, m.opts.Cwd, m.provider, m.providerCred)
+
+	case screenProviderModelForm:
+		model := strings.TrimSpace(m.form.value("model"))
+		if model == "" {
+			m.errMsg = "model is required"
 			return m, nil
 		}
-		return m.providerConnected()
+		m.providerCred.Model = model
+		m.screen = screenProviderBusy
+		m.busyLabel = "Checking tool support…"
+		return m, saveProviderModelCmd(m.ctx, m.opts.Cwd, m.provider, m.providerCred)
 
 	case screenProviderOAuth:
 		code := strings.TrimSpace(m.form.value("code"))
@@ -389,9 +415,9 @@ func (m model) submitEvidence() (tea.Model, tea.Cmd) {
 
 // --- async results ---
 
-func (m model) providerConnected() (tea.Model, tea.Cmd) {
+func (m model) providerConnected(model string) (tea.Model, tea.Cmd) {
 	m.providerDone = true
-	m.opts.Model = m.provider.ID + " · " + m.provider.DefaultModel
+	m.opts.Model = m.provider.ID + " · " + model
 	return m.toHub()
 }
 
@@ -401,12 +427,36 @@ func (m model) onOAuthExchanged(msg oauthExchangedMsg) (tea.Model, tea.Cmd) {
 		m.screen = screenProviderAuth
 		return m, nil
 	}
-	if err := m.saveProvider(msg.cred); err != nil {
-		m.errMsg = err.Error()
-		m.screen = screenProviderAuth
+	m.providerCred = msg.cred
+	m.screen = screenProviderBusy
+	m.busyLabel = "Finding models…"
+	return m, discoverProviderModelsCmd(m.ctx, m.opts.Cwd, m.provider, m.providerCred)
+}
+
+func (m model) onProviderModels(msg providerModelsMsg) (tea.Model, tea.Cmd) {
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		m.form = newForm(fieldSpec{key: "model", label: "Model ID", placeholder: m.provider.DefaultModel, value: m.provider.DefaultModel})
+		m.screen = screenProviderModelForm
 		return m, nil
 	}
-	return m.providerConnected()
+	choices := make([]choice, 0, len(msg.models)+1)
+	for _, model := range msg.models {
+		choices = append(choices, choice{id: model, label: model, desc: "provider-listed"})
+	}
+	choices = append(choices, choice{id: "__custom", label: "Type another model ID", desc: "validated before saving"})
+	m.sel = newSelector(choices...)
+	m.screen = screenProviderModel
+	return m, nil
+}
+
+func (m model) onProviderSaved(msg providerSavedMsg) (tea.Model, tea.Cmd) {
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		m.screen = screenProviderModel
+		return m, nil
+	}
+	return m.providerConnected(msg.model)
 }
 
 // beginOAuth starts the subscription login: it mints the consent URL, opens the
@@ -555,17 +605,4 @@ func (m model) onNotionSearchValidated(msg notionSearchValidatedMsg) (tea.Model,
 	m.notionMsg += " Recall is backed by Notion MCP search."
 	m.screen = screenBrainNotionDone
 	return m, nil
-}
-
-// saveProvider persists a provider credential and records the provider/model in
-// .vala.json so the next session uses it.
-func (m model) saveProvider(cred auth.Credential) error {
-	store, err := auth.Load()
-	if err != nil {
-		return err
-	}
-	if err := store.Set(m.provider.ID, cred); err != nil {
-		return err
-	}
-	return config.SaveProvider(m.opts.Cwd, m.provider.ID, m.provider.DefaultModel)
 }

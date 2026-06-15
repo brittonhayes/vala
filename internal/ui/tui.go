@@ -223,6 +223,18 @@ func (m chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modeChoiceMsg:
 		return m.onModeChoice(msg.ans)
 
+	case connectProviderChoiceMsg:
+		return m.onConnectProviderChoice(msg.ans)
+
+	case connectModelsMsg:
+		return m.onConnectModels(msg)
+
+	case connectModelChoiceMsg:
+		return m.onConnectModelChoice(msg)
+
+	case connectDoneMsg:
+		return m.onConnectDone(msg)
+
 	case spinner.TickMsg:
 		if !m.running {
 			return m, nil

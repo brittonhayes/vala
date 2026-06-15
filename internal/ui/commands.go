@@ -1,12 +1,15 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/brittonhayes/vala/internal/auth"
+	"github.com/brittonhayes/vala/internal/config"
 	"github.com/brittonhayes/vala/internal/llm"
 	"github.com/brittonhayes/vala/internal/mode"
 	"github.com/brittonhayes/vala/internal/tools"
@@ -15,6 +18,28 @@ import (
 
 type modeChoiceMsg struct {
 	ans tools.ChoiceResponse
+}
+
+type connectProviderChoiceMsg struct {
+	ans tools.ChoiceResponse
+}
+
+type connectModelsMsg struct {
+	provider llm.ProviderInfo
+	cred     auth.Credential
+	models   []string
+	err      error
+}
+
+type connectModelChoiceMsg struct {
+	provider llm.ProviderInfo
+	cred     auth.Credential
+	ans      tools.ChoiceResponse
+}
+
+type connectDoneMsg struct {
+	provider llm.Provider
+	err      error
 }
 
 // slashCommand is one operator command invoked with a leading slash. Handlers
@@ -29,7 +54,7 @@ type slashCommand struct {
 func (m chatModel) commands() []slashCommand {
 	return []slashCommand{
 		{"help", "list available commands", chatModel.cmdHelp},
-		{"connect", "choose or switch the LLM provider; /connect <provider> [key]", chatModel.cmdConnect},
+		{"connect", "choose or switch the LLM provider", chatModel.cmdConnect},
 		{"mode", "choose a specialization; /mode <name> switches the active mode live", chatModel.cmdMode},
 		{"clear", "clear the conversation and transcript (keep the banner)", chatModel.cmdClear},
 		{"compact", "summarize the conversation to reclaim context; optional focus text", chatModel.cmdCompact},
@@ -141,20 +166,27 @@ func (m chatModel) cmdHelp(_ string) (tea.Model, tea.Cmd) {
 }
 
 // cmdConnect chooses or switches the active LLM provider mid-session. With no
-// arguments it lists providers and their connection state; with a provider id it
-// switches to that provider live, optionally storing an API key (remote) or base
-// URL (local) passed inline. The credential is persisted to ~/.config/vala so it
-// survives restarts; secrets typed inline are visible in the transcript, so the
-// guided `vala connect` is the better path for first-time key entry.
+// arguments it opens a provider picker; with a provider id it jumps straight to
+// model selection. An inline secret stores an API key (remote) or base URL
+// (local), but secrets typed inline are visible in shell history, so the guided
+// `vala connect` command is the safer first-time setup path.
 func (m chatModel) cmdConnect(args string) (tea.Model, tea.Cmd) {
 	if m.running {
 		m.showCommandPanel(uiGutter + m.styles.Error.Render("busy") + "  " + m.styles.Hint.Render("wait for the current turn before switching providers"))
 		return m, nil
 	}
+	if m.repl.Agent == nil {
+		m.showCommandPanel(uiGutter + m.styles.Error.Render("no agent in this session"))
+		return m, nil
+	}
+	if m.repl.Connect == nil {
+		m.showCommandPanel(uiGutter + m.styles.Error.Render("live connect unavailable in this session"))
+		return m, nil
+	}
+
 	fields := strings.Fields(args)
 	if len(fields) == 0 {
-		m.showCommandPanel(m.connectList())
-		return m, nil
+		return m.startConnectProviderChoice()
 	}
 
 	id := fields[0]
@@ -172,31 +204,231 @@ func (m chatModel) cmdConnect(args string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
+	return m.startConnectModelChoice(info, connectCredential(info))
+}
 
-	if m.repl.Connect == nil {
-		m.showCommandPanel(uiGutter + m.styles.Error.Render("live connect unavailable in this session"))
+func (m chatModel) startConnectProviderChoice() (tea.Model, tea.Cmd) {
+	req := tools.ChoiceRequest{
+		Question: "Connect provider",
+		Mode:     tools.ChoiceSingle,
+		Options:  connectProviderOptions(),
+	}
+	reply := make(chan tools.ChoiceResponse, 1)
+	m.choice = newChoicePrompt(choiceMsg{req: req, reply: reply})
+	m.commandPanel = ""
+	m.ta.Blur()
+	m.relayout()
+	return m, func() tea.Msg {
+		return connectProviderChoiceMsg{ans: <-reply}
+	}
+}
+
+func connectProviderOptions() []tools.ChoiceOption {
+	store, _ := auth.Load()
+	options := make([]tools.ChoiceOption, 0, len(llm.Providers()))
+	for _, p := range llm.Providers() {
+		detail := connectProviderHint(p)
+		if store != nil {
+			if _, ok := store.Get(p.ID); ok {
+				detail += " · configured"
+			}
+		}
+		if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != "" {
+			detail += " · " + p.APIKeyEnv
+		}
+		options = append(options, tools.ChoiceOption{ID: p.ID, Label: p.Name, Detail: detail})
+	}
+	return options
+}
+
+func connectProviderHint(p llm.ProviderInfo) string {
+	switch {
+	case p.Local:
+		return "local server, no key"
+	case p.OAuth:
+		return "subscription login or API key"
+	case p.APIKeyEnv != "":
+		return "API key or " + p.APIKeyEnv
+	default:
+		return "API key"
+	}
+}
+
+func (m chatModel) onConnectProviderChoice(ans tools.ChoiceResponse) (tea.Model, tea.Cmd) {
+	if ans.Canceled || len(ans.Selected) == 0 {
+		return m, nil
+	}
+	info, ok := llm.Builtin(ans.Selected[0])
+	if !ok {
+		m.showCommandPanel(uiGutter + m.styles.Error.Render("unknown provider: "+ans.Selected[0]))
+		return m, nil
+	}
+	return m.startConnectModelChoice(info, connectCredential(info))
+}
+
+func (m chatModel) startConnectModelChoice(info llm.ProviderInfo, cred auth.Credential) (tea.Model, tea.Cmd) {
+	m.showCommandPanel(uiGutter + m.styles.ToolMeta.Render("finding models for "+info.ID+"…"))
+	return m, discoverConnectModelsCmd(m.connectContext(), m.repl.Config, info, cred)
+}
+
+func discoverConnectModelsCmd(ctx context.Context, cfg config.Config, info llm.ProviderInfo, cred auth.Credential) tea.Cmd {
+	return func() tea.Msg {
+		models, err := llm.DiscoverModels(ctx, cfg, info.ID, cred)
+		if err != nil {
+			return connectModelsMsg{provider: info, cred: cred, err: err}
+		}
+		if info.Local {
+			models = llm.ToolCompatibleModels(ctx, cfg, info.ID, cred, models)
+			if len(models) == 0 {
+				return connectModelsMsg{provider: info, cred: cred, err: fmt.Errorf("no installed %s models accept Vala's tools", info.Name)}
+			}
+		}
+		return connectModelsMsg{provider: info, cred: cred, models: models}
+	}
+}
+
+func (m chatModel) onConnectModels(msg connectModelsMsg) (tea.Model, tea.Cmd) {
+	if msg.err != nil {
+		m.showCommandPanel(uiGutter + m.styles.Error.Render("not connected: "+msg.err.Error()) + "\n" +
+			uiGutter + m.styles.Hint.Render(connectHint(msg.provider)))
 		return m, nil
 	}
 
-	model := info.DefaultModel
-	if store, err := auth.Load(); err == nil {
-		if cred, ok := store.Get(id); ok && cred.Model != "" {
-			model = cred.Model
+	req := tools.ChoiceRequest{
+		Question:  "Choose " + msg.provider.ID + " model",
+		Mode:      tools.ChoiceSingle,
+		Options:   connectModelOptions(msg.provider, msg.models),
+		AllowChat: true,
+	}
+	reply := make(chan tools.ChoiceResponse, 1)
+	m.choice = newChoicePrompt(choiceMsg{req: req, reply: reply})
+	m.commandPanel = ""
+	m.ta.Blur()
+	m.relayout()
+	return m, func() tea.Msg {
+		return connectModelChoiceMsg{provider: msg.provider, cred: msg.cred, ans: <-reply}
+	}
+}
+
+func connectModelOptions(info llm.ProviderInfo, models []string) []tools.ChoiceOption {
+	models = orderedConnectModels(models, info.DefaultModel)
+	options := make([]tools.ChoiceOption, 0, len(models))
+	for _, model := range models {
+		detail := "provider-listed"
+		if model == info.DefaultModel {
+			detail = "default"
+		}
+		options = append(options, tools.ChoiceOption{ID: model, Label: model, Detail: detail, Default: model == info.DefaultModel})
+	}
+	return options
+}
+
+func orderedConnectModels(models []string, def string) []string {
+	out := make([]string, 0, len(models))
+	seen := map[string]bool{}
+	if def != "" {
+		for _, model := range models {
+			if model == def {
+				out = append(out, model)
+				seen[model] = true
+				break
+			}
 		}
 	}
+	for _, model := range models {
+		if model != "" && !seen[model] {
+			out = append(out, model)
+			seen[model] = true
+		}
+	}
+	return out
+}
 
-	provider, err := m.repl.Connect(id, model)
+func (m chatModel) onConnectModelChoice(msg connectModelChoiceMsg) (tea.Model, tea.Cmd) {
+	if msg.ans.Canceled {
+		return m, nil
+	}
+	model := ""
+	if len(msg.ans.Selected) > 0 {
+		model = msg.ans.Selected[0]
+	} else {
+		model = strings.TrimSpace(msg.ans.Message)
+	}
+	if model == "" {
+		return m, nil
+	}
+	msg.cred.Model = model
+	m.showCommandPanel(uiGutter + m.styles.ToolMeta.Render("checking tool support for "+model+"…"))
+	return m, connectDoneCmd(m.connectContext(), msg.provider, msg.cred, m.repl.Connect)
+}
+
+func connectDoneCmd(ctx context.Context, info llm.ProviderInfo, cred auth.Credential, connect func(provider, model string) (llm.Provider, error)) tea.Cmd {
+	return func() tea.Msg {
+		provider, err := connect(info.ID, cred.Model)
+		if err != nil {
+			return connectDoneMsg{err: err}
+		}
+		if err := validateProviderTools(ctx, provider); err != nil {
+			return connectDoneMsg{err: err}
+		}
+		if err := persistConnectChoice(info, cred); err != nil {
+			return connectDoneMsg{err: err}
+		}
+		return connectDoneMsg{provider: provider}
+	}
+}
+
+func validateProviderTools(ctx context.Context, provider llm.Provider) error {
+	_, err := provider.Complete(ctx,
+		"Validate that this model accepts tool definitions.",
+		[]llm.Message{llm.UserText("Reply with ok.")},
+		[]llm.ToolDef{{
+			Name:        "noop",
+			Description: "A no-op tool used only to validate tool-call support.",
+			Properties:  map[string]any{},
+		}},
+	)
 	if err != nil {
-		hint := "run `vala connect` for guided setup"
-		if info.APIKeyEnv != "" {
-			hint = "add a key: /connect " + id + " <api-key>  ·  or set " + info.APIKeyEnv
-		} else if info.Local {
-			hint = "point at your server: /connect " + id + " <base-url>"
+		return fmt.Errorf("model %q does not support Vala tools: %w", provider.Model(), err)
+	}
+	return nil
+}
+
+func persistConnectChoice(info llm.ProviderInfo, cred auth.Credential) error {
+	store, err := auth.Load()
+	if err != nil {
+		return err
+	}
+	if existing, ok := store.Get(info.ID); ok {
+		if cred.Type == "" {
+			cred.Type = existing.Type
 		}
-		m.showCommandPanel(uiGutter + m.styles.Error.Render("not connected: "+err.Error()) + "\n" + uiGutter + m.styles.Hint.Render(hint))
+		if cred.Key == "" {
+			cred.Key = existing.Key
+		}
+		if cred.BaseURL == "" {
+			cred.BaseURL = existing.BaseURL
+		}
+		if cred.Access == "" {
+			cred.Access, cred.Refresh, cred.Expiry = existing.Access, existing.Refresh, existing.Expiry
+		}
+	}
+	if cred.Type == "" {
+		cred.Type = "api"
+	}
+	return store.Set(info.ID, cred)
+}
+
+func (m chatModel) onConnectDone(msg connectDoneMsg) (tea.Model, tea.Cmd) {
+	if msg.err != nil {
+		m.showCommandPanel(uiGutter + m.styles.Error.Render("not connected: "+msg.err.Error()) + "\n" +
+			uiGutter + m.styles.Hint.Render("run `vala connect` for guided setup"))
 		return m, nil
 	}
-
+	provider := msg.provider
+	if m.repl.Cwd != "" {
+		_ = config.SaveProvider(m.repl.Cwd, provider.Provider(), provider.Model())
+	}
 	m.repl.Agent.SetProvider(provider)
 	m.repl.Model = provider.Provider() + " · " + provider.Model()
 	m.showCommandPanel(uiGutter + m.styles.BannerTag.Render("connected") + "  " +
@@ -204,37 +436,35 @@ func (m chatModel) cmdConnect(args string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// connectList renders the provider picker shown by a bare /connect.
-func (m chatModel) connectList() string {
-	store, _ := auth.Load()
-	var b strings.Builder
-	b.WriteString(uiGutter + m.styles.BannerTag.Render("providers") + "\n")
-	for _, p := range llm.Providers() {
-		mark := " "
-		if store != nil {
-			if _, ok := store.Get(p.ID); ok {
-				mark = "✓"
-			}
+func connectCredential(info llm.ProviderInfo) auth.Credential {
+	cred := auth.Credential{Type: "api"}
+	if store, err := auth.Load(); err == nil {
+		if existing, ok := store.Get(info.ID); ok {
+			cred = existing
 		}
-		if mark == " " && p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != "" {
-			mark = "✓"
-		}
-		hint := "API key"
-		switch {
-		case p.Local:
-			hint = "local server, no key"
-		case p.OAuth:
-			hint = "subscription login (`vala connect`) or API key"
-		case p.APIKeyEnv != "":
-			hint = "API key or " + p.APIKeyEnv
-		}
-		b.WriteString(fmt.Sprintf("%s%s %s  %s\n",
-			uiGutter,
-			m.styles.ToolGlyph.Render(mark), m.styles.ToolCall.Render(p.ID), m.styles.Hint.Render(hint)))
 	}
-	b.WriteString(uiGutter + m.styles.Hint.Render("switch: /connect <provider>   ·   add a key: /connect <provider> <api-key>") + "\n")
-	b.WriteString(uiGutter + m.styles.Hint.Render("guided setup with masked key entry: run `vala connect` in your shell"))
-	return strings.TrimRight(b.String(), "\n")
+	if cred.Type == "" {
+		cred.Type = "api"
+	}
+	if info.Local && cred.BaseURL == "" {
+		cred.BaseURL = info.BaseURL
+	}
+	return cred
+}
+
+func connectHint(info llm.ProviderInfo) string {
+	if info.Local {
+		return "start the local server or pass a base URL: /connect " + info.ID + " <base-url>"
+	}
+	if info.APIKeyEnv != "" {
+		return "add a key with `vala connect " + info.ID + "` or set " + info.APIKeyEnv
+	}
+	return "run `vala connect " + info.ID + "` for guided setup"
+}
+
+func (m chatModel) connectContext() context.Context {
+	ctx, _ := context.WithTimeout(context.Background(), 30*time.Second)
+	return ctx
 }
 
 // storeInlineCredential persists a secret passed to /connect: a base URL for a

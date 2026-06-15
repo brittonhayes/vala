@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"github.com/brittonhayes/vala/internal/auth/oauth"
 	"github.com/brittonhayes/vala/internal/brain"
 	"github.com/brittonhayes/vala/internal/config"
+	"github.com/brittonhayes/vala/internal/llm"
 	"github.com/brittonhayes/vala/internal/mcp"
 	"github.com/brittonhayes/vala/internal/tools"
 	tea "github.com/charmbracelet/bubbletea"
@@ -19,6 +21,20 @@ import (
 type oauthExchangedMsg struct {
 	cred auth.Credential
 	err  error
+}
+
+// providerModelsMsg carries models discovered from the provider after auth/base
+// URL is known. Local providers are filtered to models that accept tools.
+type providerModelsMsg struct {
+	models []string
+	err    error
+}
+
+// providerSavedMsg reports whether the selected model passed tool validation and
+// was persisted as the active provider.
+type providerSavedMsg struct {
+	model string
+	err   error
 }
 
 // evidenceValidatedMsg carries the result of dialing a just-saved evidence
@@ -128,6 +144,49 @@ func exchangeOAuthCmd(ctx context.Context, code, verifier string) tea.Cmd {
 			Refresh: tok.Refresh,
 			Expiry:  tok.Expiry.UnixMilli(),
 		}}
+	}
+}
+
+func discoverProviderModelsCmd(ctx context.Context, cwd string, info llm.ProviderInfo, cred auth.Credential) tea.Cmd {
+	return func() tea.Msg {
+		cfg, err := config.Load(cwd)
+		if err != nil {
+			return providerModelsMsg{err: err}
+		}
+		models, err := llm.DiscoverModels(ctx, cfg, info.ID, cred)
+		if err != nil {
+			return providerModelsMsg{err: err}
+		}
+		if info.Local {
+			models = llm.ToolCompatibleModels(ctx, cfg, info.ID, cred, models)
+			if len(models) == 0 {
+				return providerModelsMsg{err: fmt.Errorf("no installed %s models accept Vala's tools", info.Name)}
+			}
+		}
+		return providerModelsMsg{models: models}
+	}
+}
+
+func saveProviderModelCmd(ctx context.Context, cwd string, info llm.ProviderInfo, cred auth.Credential) tea.Cmd {
+	return func() tea.Msg {
+		cfg, err := config.Load(cwd)
+		if err != nil {
+			return providerSavedMsg{err: err}
+		}
+		if err := llm.ValidateToolSupport(ctx, cfg, info.ID, cred, cred.Model); err != nil {
+			return providerSavedMsg{err: err}
+		}
+		store, err := auth.Load()
+		if err != nil {
+			return providerSavedMsg{err: err}
+		}
+		if err := store.Set(info.ID, cred); err != nil {
+			return providerSavedMsg{err: err}
+		}
+		if err := config.SaveProvider(cwd, info.ID, cred.Model); err != nil {
+			return providerSavedMsg{err: err}
+		}
+		return providerSavedMsg{model: cred.Model}
 	}
 }
 

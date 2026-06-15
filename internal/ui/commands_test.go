@@ -6,10 +6,12 @@ import (
 	"testing"
 
 	"github.com/brittonhayes/vala/internal/agent"
+	"github.com/brittonhayes/vala/internal/auth"
 	"github.com/brittonhayes/vala/internal/llm"
 	"github.com/brittonhayes/vala/internal/mode"
 	"github.com/brittonhayes/vala/internal/permission"
 	"github.com/brittonhayes/vala/internal/tool"
+	"github.com/brittonhayes/vala/internal/tools"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -32,14 +34,47 @@ func TestConnectSwitchesProviderLive(t *testing.T) {
 		t.Fatal("agent should start disconnected")
 	}
 	m.repl.Connect = func(provider, model string) (llm.Provider, error) { return fakeProvider{}, nil }
+	info, ok := llm.Builtin("anthropic")
+	if !ok {
+		t.Fatal("anthropic builtin missing")
+	}
 
-	res, _ := m.cmdConnect("anthropic")
+	res, cmd := m.onConnectModelChoice(connectModelChoiceMsg{
+		provider: info,
+		cred:     auth.Credential{Type: "api"},
+		ans:      tools.ChoiceResponse{Selected: []string{"claude-opus-4-8"}},
+	})
 	mm := res.(chatModel)
+	if cmd == nil {
+		t.Fatal("model choice should validate and connect asynchronously")
+	}
+	msg := cmd().(connectDoneMsg)
+	res, _ = mm.Update(msg)
+	mm = res.(chatModel)
 	if !mm.repl.Agent.Connected() {
 		t.Fatal("agent should be connected after /connect")
 	}
 	if mm.repl.Model != "fakeprov · fake-model" {
 		t.Errorf("banner model = %q, want fakeprov · fake-model", mm.repl.Model)
+	}
+}
+
+func TestBareConnectOpensProviderPicker(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := newTestModel(t)
+	m.repl.Agent = agent.New(nil, tool.NewRegistry(), permission.New(permission.ModeAsk, nil), "", 1, 1, "", agent.Session{Mode: mode.Default()})
+	m.repl.Connect = func(provider, model string) (llm.Provider, error) { return fakeProvider{}, nil }
+
+	res, cmd := m.cmdConnect("")
+	mm := res.(chatModel)
+	if cmd == nil {
+		t.Fatal("bare /connect should wait for provider choice")
+	}
+	if mm.choice == nil {
+		t.Fatal("bare /connect should open provider picker")
+	}
+	if view := mm.choiceView(); !strings.Contains(view, "Connect provider") || !strings.Contains(view, "anthropic") {
+		t.Fatalf("provider picker missing expected rows:\n%s", view)
 	}
 }
 

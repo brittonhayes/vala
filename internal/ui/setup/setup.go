@@ -10,6 +10,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/brittonhayes/vala/internal/auth"
 	"github.com/brittonhayes/vala/internal/brain"
 	"github.com/brittonhayes/vala/internal/config"
 	"github.com/brittonhayes/vala/internal/llm"
@@ -31,6 +32,8 @@ const (
 	screenProviderOAuth
 	screenProviderKey
 	screenProviderLocal
+	screenProviderModel
+	screenProviderModelForm
 	screenProviderBusy
 	screenBrainPick
 	screenBrainNotionPage // parent-page prompt before a fresh provision
@@ -107,6 +110,7 @@ type model struct {
 
 	// provider sub-flow state.
 	provider      llm.ProviderInfo
+	providerCred  auth.Credential
 	oauthVerifier string
 
 	// evidencePreset is the source kind being configured ("scanner"/"wiz"/"custom").
