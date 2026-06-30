@@ -161,7 +161,11 @@ Config knobs (`ContextWindow`, `AutoCompactThreshold`, `Model`, `MaxTokens`,
 
 - **No streaming UI protocol.** `Complete` returns a whole message; the TUI's
   rendering is out of scope here.
-- **No multi-agent orchestration.** One agent, one loop.
+- **No multi-agent orchestration *here*.** This spec is the single lead loop;
+  concurrent tool calls and subagents are
+  [SPEC-0015](SPEC-0015-subagents-and-parallel-execution.md), and per-role /
+  fallback model routing is
+  [SPEC-0016](SPEC-0016-model-roles-and-fallback-routing.md).
 - **No cross-session memory beyond the brain.** Durable memory is the brain
   ([SPEC-0002](SPEC-0002-brain-and-persistence.md)); the transcript is a record,
   not recalled context.
