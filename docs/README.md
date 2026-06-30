@@ -31,6 +31,10 @@ not a code listing — it is the set of promises that code must keep.
 | [SPEC-0012](SPEC-0012-coverage-and-feedback.md) | Coverage & Feedback | The coverage map, upsert-by-technique, hypothesis weighting, the feedback-stage metrics |
 | [SPEC-0013](SPEC-0013-maturity-and-autonomy.md) | Maturity & Autonomy | The HMM maturity dial (0–4), permission derivation, prompt framing — autonomy, orthogonal to modes |
 | [SPEC-0014](SPEC-0014-modes-and-skills.md) | Modes & Skills | Selectable specializations (hunt, detect), the tool filter, the `/mode` command, and Claude-Code-style skills |
+| [SPEC-0015](SPEC-0015-subagents-and-parallel-execution.md) | Subagents & Parallel Execution | Concurrent tool calls, the `task` tool, isolated sub-hunters, schema-validated results |
+| [SPEC-0016](SPEC-0016-model-roles-and-fallback-routing.md) | Model Roles & Fallback Routing | Per-role models (default, smol, slow, plan, triage, advisor, compact), fallback chains, the router |
+| [SPEC-0017](SPEC-0017-advisor.md) | The Advisor | A second model watching every turn — the false-positive skeptic, notes/concerns/blockers |
+| [SPEC-0018](SPEC-0018-threat-intelligence-and-web-enrichment.md) | Threat Intelligence & Web Enrichment | `web_search` and `threat_intel` (CVE/KEV/OSV/ATT&CK) as untrusted, read-only intel sources |
 
 ## How to read a spec
 
